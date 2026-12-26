@@ -34,6 +34,9 @@ android {
     buildFeatures {
         compose = true
     }
+    androidResources {
+        noCompress += listOf("task", "tflite")
+    }
 }
 
 dependencies {
@@ -52,4 +55,17 @@ dependencies {
     androidTestImplementation(libs.androidx.junit)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
     debugImplementation(libs.androidx.compose.ui.tooling)
+    // 1. CameraX（用來開前鏡頭、顯示預覽畫面與即時抓幀）
+    val cameraxVersion = "1.4.0"
+    implementation("androidx.camera:camera-core:$cameraxVersion")
+    implementation("androidx.camera:camera-camera2:$cameraxVersion")
+    implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
+    implementation("androidx.camera:camera-view:$cameraxVersion")
+    // 2. MediaPipe Tasks Vision（用來偵測上半身骨架 Pose 與手部關鍵點 Hand）
+    implementation("com.google.mediapipe:tasks-vision:0.10.20")
+    // 3. TensorFlow Lite / LiteRT（如果你之後要把自己訓練的 .tflite 模型放進來推論）
+    //implementation("org.tensorflow:tensorflow-lite:2.16.1")
+    //implementation("org.tensorflow:tensorflow-lite-support:0.4.4")
+    // 4. Accompanist Permissions（在 Jetpack Compose 中處理相機權限最方便）
+    implementation("com.google.accompanist:accompanist-permissions:0.36.0")
 }
