@@ -68,4 +68,5 @@ dependencies {
     //implementation("org.tensorflow:tensorflow-lite-support:0.4.4")
     // 4. Accompanist Permissions（在 Jetpack Compose 中處理相機權限最方便）
     implementation("com.google.accompanist:accompanist-permissions:0.36.0")
+    implementation("androidx.camera:camera-video:1.4.0") // 如果你原本 cameraX 是別的版本，請改成一樣的數字
 }
