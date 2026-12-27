@@ -95,13 +95,14 @@ val HAND_CONNECTIONS = listOf(
     5 to 9, 9 to 13, 13 to 17               // 掌骨橫向連線
 )
 
-// 混合架構：同時支援靜態（單格圖片）與動態（多格影片序列）
+// 混合架構：同時支援靜態（單格圖片）與動態（多格影片序列，含手臂 + 手指關節）
 data class ActionTemplate(
     val actionName: String,
     val isDynamic: Boolean,
-    val armVector: FloatArray,           // 靜態用：手臂向量
-    val handVector: FloatArray?,         // 靜態用：手指 21 關節向量
-    val sequence: List<FloatArray>? = null // 動態用：連續多格的手臂向量序列
+    val armVector: FloatArray,                  // 靜態用：手臂向量
+    val handVector: FloatArray?,                // 靜態用：手指 21 關節向量
+    val sequence: List<FloatArray>? = null,     // 動態用：連續多格的手臂向量序列
+    val handSequence: List<FloatArray?>? = null // 動態用：連續多格的手指 21 關節向量序列
 )
 
 // 只計算「手肘、手腕、手掌」相對肩中點的動態向量
@@ -182,8 +183,13 @@ fun calculateStaticScore(
     }
 }
 
-// 動態比對：簡易 DTW（動態時間規整），計算兩段連續動作軌跡的相似度 (0f ~ 1f)
-fun calculateDtwSimilarity(seqA: List<FloatArray>, seqB: List<FloatArray>): Float {
+// 動態比對：簡易 DTW（動態時間規整），同時結合手臂軌跡 (60%) 與手指形狀 (40%)
+fun calculateDtwSimilarity(
+    seqA: List<FloatArray>,
+    seqB: List<FloatArray>,
+    handSeqA: List<FloatArray?>? = null,
+    handSeqB: List<FloatArray?>? = null
+): Float {
     val n = seqA.size
     val m = seqB.size
     if (n == 0 || m == 0) return 0f
@@ -193,7 +199,15 @@ fun calculateDtwSimilarity(seqA: List<FloatArray>, seqB: List<FloatArray>): Floa
 
     for (i in 1..n) {
         for (j in 1..m) {
-            val cost = 1f - cosineSimilarity(seqA[i - 1], seqB[j - 1])
+            val armCost = 1f - cosineSimilarity(seqA[i - 1], seqB[j - 1])
+            val hA = handSeqA?.getOrNull(i - 1)
+            val hB = handSeqB?.getOrNull(j - 1)
+            val cost = if (hA != null && hB != null) {
+                val handCost = 1f - cosineSimilarity(hA, hB)
+                0.6f * armCost + 0.4f * handCost
+            } else {
+                armCost
+            }
             val prevMin = min(dtw[i - 1][j], min(dtw[i][j - 1], dtw[i - 1][j - 1]))
             dtw[i][j] = cost + prevMin
         }
@@ -267,7 +281,7 @@ fun loadThumbnailForAction(actionDir: File): Bitmap? {
     }
 }
 
-// 共用：從 actions 資料夾讀取所有範本（圖片=靜態，影片=12格動態序列）
+// 共用：從 actions 資料夾讀取所有範本（圖片=靜態，影片=12格動態序列含手臂+手指）
 suspend fun loadAllActionTemplates(context: android.content.Context): List<ActionTemplate> =
     withContext(Dispatchers.IO) {
         val resultList = mutableListOf<ActionTemplate>()
@@ -287,6 +301,8 @@ suspend fun loadAllActionTemplates(context: android.content.Context): List<Actio
                 .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build())
                 .setRunningMode(RunningMode.IMAGE)
                 .setNumHands(1)
+                .setMinHandDetectionConfidence(0.35f)
+                .setMinHandPresenceConfidence(0.35f)
                 .build()
         )
 
@@ -295,7 +311,7 @@ suspend fun loadAllActionTemplates(context: android.content.Context): List<Actio
                 val actionName = actionDir.name
                 actionDir.listFiles()?.filter { it.isFile }?.forEach { file ->
                     if (file.extension.equals("mp4", ignoreCase = true)) {
-                        // 影片：均勻擷取 12 格形成動態軌跡序列
+                        // 影片：均勻擷取 12 格，同時記錄手臂與手指 21 點關節序列
                         val retriever = MediaMetadataRetriever()
                         try {
                             retriever.setDataSource(file.absolutePath)
@@ -305,16 +321,24 @@ suspend fun loadAllActionTemplates(context: android.content.Context): List<Actio
 
                             val sampleCount = 12
                             val seq = mutableListOf<FloatArray>()
+                            val handSeq = mutableListOf<FloatArray?>()
 
                             for (i in 0 until sampleCount) {
                                 val ratio = 0.08f + (0.84f * i / (sampleCount - 1))
                                 val timeUs = (durationMs * ratio * 1000L).toLong()
-                                val frame = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                                val frame = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
                                 if (frame != null) {
                                     val mpImg = BitmapImageBuilder(frame).build()
                                     val pRes = poseLandmarker.detect(mpImg)
+                                    val hRes = handLandmarker.detect(mpImg)
                                     if (pRes.landmarks().isNotEmpty()) {
-                                        extractDynamicArmVector(pRes.landmarks()[0])?.let { seq.add(it) }
+                                        extractDynamicArmVector(pRes.landmarks()[0])?.let { armVec ->
+                                            seq.add(armVec)
+                                            val handVec = if (hRes.landmarks().isNotEmpty()) {
+                                                extractHandVector(hRes.landmarks()[0])
+                                            } else null
+                                            handSeq.add(handVec)
+                                        }
                                     }
                                     frame.recycle()
                                 }
@@ -325,8 +349,9 @@ suspend fun loadAllActionTemplates(context: android.content.Context): List<Actio
                                         actionName = actionName,
                                         isDynamic = true,
                                         armVector = seq[seq.size / 2],
-                                        handVector = null,
-                                        sequence = seq
+                                        handVector = handSeq.filterNotNull().firstOrNull(),
+                                        sequence = seq,
+                                        handSequence = handSeq
                                     )
                                 )
                             }
@@ -354,7 +379,8 @@ suspend fun loadAllActionTemplates(context: android.content.Context): List<Actio
                                             isDynamic = false,
                                             armVector = armVec,
                                             handVector = handVec,
-                                            sequence = null
+                                            sequence = null,
+                                            handSequence = null
                                         )
                                     )
                                 }
@@ -573,7 +599,7 @@ fun MainAppNavigation() {
             text = {
                 Column {
                     Text(
-                        text = "輸入相同的名稱，照片與影片會自動存進同一個動作資料集裡。\n• 拍照＝靜態手指動作\n• 錄影＝動態揮動動作",
+                        text = "輸入相同的名稱，照片與影片會自動存進同一個動作資料集裡。\n• 拍照＝靜態手指動作\n• 錄影＝動態揮動動作（含手指關節）",
                         fontSize = 14.sp,
                         color = Color.Gray
                     )
@@ -874,7 +900,7 @@ fun DictionaryScreen(onBack: () -> Unit) {
 }
 
 // =========================================================================
-// 練習模式（自動分流：靜態手指比對 + 動態揮動 DTW 比對 + 800ms 餘韻）
+// 練習模式（自動分流：靜態手指比對 + 動態揮動 DTW 含手指關節比對）
 // =========================================================================
 @Composable
 fun PracticeScreen(onBack: () -> Unit) {
@@ -899,6 +925,7 @@ fun PracticeScreen(onBack: () -> Unit) {
 
     val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
     val recentArmFrames = remember { ArrayDeque<FloatArray>() }
+    val recentHandFrames = remember { ArrayDeque<FloatArray?>() }
 
     val tts = remember {
         var engine: TextToSpeech? = null
@@ -927,6 +954,8 @@ fun PracticeScreen(onBack: () -> Unit) {
                 .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build())
                 .setRunningMode(RunningMode.IMAGE)
                 .setNumHands(2)
+                .setMinHandDetectionConfidence(0.35f)
+                .setMinHandPresenceConfidence(0.35f)
                 .build()
         )
     }
@@ -939,6 +968,7 @@ fun PracticeScreen(onBack: () -> Unit) {
         matchScore = 0f
         holdStartTime = 0L
         recentArmFrames.clear()
+        recentHandFrames.clear()
         tts?.speak("請比出：$next", TextToSpeech.QUEUE_FLUSH, null, null)
     }
 
@@ -1023,17 +1053,19 @@ fun PracticeScreen(onBack: () -> Unit) {
                             val currentPose = if (pRes.landmarks().isNotEmpty()) pRes.landmarks()[0] else emptyList()
                             val currentHands = hRes.landmarks()
                             val armVec = if (currentPose.isNotEmpty()) extractDynamicArmVector(currentPose) else null
+                            val primaryHandVec = if (currentHands.isNotEmpty()) extractHandVector(currentHands[0]) else null
 
                             var bestTargetScore = 0f
                             val targetTemplates = templates.filter { it.actionName == currentTargetAction }
 
                             if (armVec != null) {
                                 recentArmFrames.addLast(armVec)
+                                recentHandFrames.addLast(primaryHandVec)
                                 if (recentArmFrames.size > 12) recentArmFrames.removeFirst()
+                                if (recentHandFrames.size > 12) recentHandFrames.removeFirst()
 
                                 val isCurrentlyMoving = isHandMoving(recentArmFrames.toList())
                                 if (isCurrentlyMoving) lastMoveTime = now
-                                // 只要最近 0.8 秒內有移動過，就持續跑 DTW，不會在揮手折返點斷掉
                                 val moving = (now - lastMoveTime) < 800L
 
                                 // 1. 靜態範本比對
@@ -1047,11 +1079,12 @@ fun PracticeScreen(onBack: () -> Unit) {
                                     }
                                 }
 
-                                // 2. 動態範本比對（只有手在動的時候或剛動完 0.8 秒內才執行）
+                                // 2. 動態範本比對（手臂軌跡 + 手指關節）
                                 if (moving && recentArmFrames.size >= 6) {
                                     val liveSeq = recentArmFrames.toList()
+                                    val liveHandSeq = recentHandFrames.toList()
                                     for (t in targetTemplates.filter { it.isDynamic && it.sequence != null }) {
-                                        val score = calculateDtwSimilarity(liveSeq, t.sequence!!)
+                                        val score = calculateDtwSimilarity(liveSeq, t.sequence!!, liveHandSeq, t.handSequence)
                                         if (score > bestTargetScore) bestTargetScore = score
                                     }
                                 }
@@ -1220,7 +1253,7 @@ fun PracticeScreen(onBack: () -> Unit) {
 }
 
 // =========================================================================
-// 手勢翻譯核心頁面（同一個鏡頭自動分流：靜態手指 + 動態揮動 DTW + 800ms 餘韻）
+// 手勢翻譯核心頁面（同一個鏡頭自動分流：靜態手指 + 動態揮動 DTW 含手指關節）
 // =========================================================================
 @Composable
 fun GestureTranslateScreen(onBack: () -> Unit) {
@@ -1249,6 +1282,7 @@ fun GestureTranslateScreen(onBack: () -> Unit) {
     val passThreshold = 0.88f
     val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
     val recentArmFrames = remember { ArrayDeque<FloatArray>() }
+    val recentHandFrames = remember { ArrayDeque<FloatArray?>() }
 
     val tts = remember {
         var engine: TextToSpeech? = null
@@ -1279,8 +1313,8 @@ fun GestureTranslateScreen(onBack: () -> Unit) {
                 .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build())
                 .setRunningMode(RunningMode.IMAGE)
                 .setNumHands(2)
-                .setMinHandDetectionConfidence(0.4f)
-                .setMinHandPresenceConfidence(0.4f)
+                .setMinHandDetectionConfidence(0.35f)
+                .setMinHandPresenceConfidence(0.35f)
                 .build()
         )
     }
@@ -1360,6 +1394,7 @@ fun GestureTranslateScreen(onBack: () -> Unit) {
                             val currentPose = if (pRes.landmarks().isNotEmpty()) pRes.landmarks()[0] else emptyList()
                             val currentHands = hRes.landmarks()
                             val armVec = if (currentPose.isNotEmpty()) extractDynamicArmVector(currentPose) else null
+                            val primaryHandVec = if (currentHands.isNotEmpty()) extractHandVector(currentHands[0]) else null
 
                             var topName = "請舉起手比出動作"
                             var topScore = 0f
@@ -1367,11 +1402,12 @@ fun GestureTranslateScreen(onBack: () -> Unit) {
 
                             if (armVec != null && templates.isNotEmpty()) {
                                 recentArmFrames.addLast(armVec)
+                                recentHandFrames.addLast(primaryHandVec)
                                 if (recentArmFrames.size > 12) recentArmFrames.removeFirst()
+                                if (recentHandFrames.size > 12) recentHandFrames.removeFirst()
 
                                 val isCurrentlyMoving = isHandMoving(recentArmFrames.toList())
                                 if (isCurrentlyMoving) lastMoveTime = now
-                                // 只要最近 0.8 秒內有移動過，就持續跑 DTW，不會在揮手折返點斷掉
                                 val moving = (now - lastMoveTime) < 800L
 
                                 // 1. 靜態比對（圖片範本，75% 手指 + 25% 手臂，含手臂位置防呆）
@@ -1389,11 +1425,12 @@ fun GestureTranslateScreen(onBack: () -> Unit) {
                                     }
                                 }
 
-                                // 2. 動態比對（影片範本，僅在移動中或剛動完 0.8 秒內觸發）
+                                // 2. 動態比對（影片範本，手臂軌跡 + 手指關節，僅在移動中或剛動完 0.8 秒內觸發）
                                 if (moving && recentArmFrames.size >= 6) {
                                     val liveSeq = recentArmFrames.toList()
+                                    val liveHandSeq = recentHandFrames.toList()
                                     for (t in templates.filter { it.isDynamic && it.sequence != null }) {
-                                        val score = calculateDtwSimilarity(liveSeq, t.sequence!!)
+                                        val score = calculateDtwSimilarity(liveSeq, t.sequence!!, liveHandSeq, t.handSequence)
                                         if (score > topScore) {
                                             topScore = score
                                             topName = t.actionName
@@ -1579,7 +1616,7 @@ fun GestureTranslateScreen(onBack: () -> Unit) {
 }
 
 // =========================================================================
-// 檢視動作庫的照片／影片
+// 檢視動作庫的照片／影片（已優化影片抓取精準度與手指偵測靈敏度）
 // =========================================================================
 @Composable
 fun MediaPreviewScreen(file: File, onBack: () -> Unit) {
@@ -1621,6 +1658,8 @@ fun MediaPreviewScreen(file: File, onBack: () -> Unit) {
                         .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build())
                         .setRunningMode(RunningMode.IMAGE)
                         .setNumHands(2)
+                        .setMinHandDetectionConfidence(0.35f)
+                        .setMinHandPresenceConfidence(0.35f)
                         .build()
                 )
 
@@ -1681,6 +1720,8 @@ fun MediaPreviewScreen(file: File, onBack: () -> Unit) {
                             .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand_landmarker.task").build())
                             .setRunningMode(RunningMode.IMAGE)
                             .setNumHands(2)
+                            .setMinHandDetectionConfidence(0.35f)
+                            .setMinHandPresenceConfidence(0.35f)
                             .build()
                     )
                     try {
@@ -1689,7 +1730,7 @@ fun MediaPreviewScreen(file: File, onBack: () -> Unit) {
                             val vv = videoViewRef
                             if (vv != null && vv.isPlaying) {
                                 val posUs = vv.currentPosition * 1000L
-                                val frame = retriever.getFrameAtTime(posUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                                val frame = retriever.getFrameAtTime(posUs, MediaMetadataRetriever.OPTION_CLOSEST)
                                 if (frame != null) {
                                     mediaW = frame.width
                                     mediaH = frame.height
@@ -1701,7 +1742,7 @@ fun MediaPreviewScreen(file: File, onBack: () -> Unit) {
                                     frame.recycle()
                                 }
                             }
-                            delay(500L)
+                            delay(150L)
                         }
                     } finally {
                         retriever.release()
@@ -1743,6 +1784,9 @@ fun MediaPreviewScreen(file: File, onBack: () -> Unit) {
                     if (hand.size >= 21) {
                         for ((s, e) in HAND_CONNECTIONS) {
                             drawLine(Color(0xFF00E5FF), toOffset(hand[s]), toOffset(hand[e]), 6f, StrokeCap.Round)
+                        }
+                        for (pt in hand) {
+                            drawCircle(Color.White, 6f, toOffset(pt))
                         }
                     }
                 }
@@ -1935,7 +1979,7 @@ fun RecordMainScreen(
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text(text = "錄製動作", fontSize = 28.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 28.dp))
-        MenuCardButton("影片", "動態手勢（例如揮手、拍手）", Color(0xFF9C27B0), Modifier.fillMaxWidth().weight(1f), onVideoClick)
+        MenuCardButton("影片", "動態手勢（含手指關節）", Color(0xFF9C27B0), Modifier.fillMaxWidth().weight(1f), onVideoClick)
         Spacer(modifier = Modifier.height(16.dp))
         MenuCardButton("圖片", "靜態動作（例如比讚、愛你）", Color(0xFF673AB7), Modifier.fillMaxWidth().weight(1f), onImageClick)
         Spacer(modifier = Modifier.height(16.dp))
@@ -2050,7 +2094,7 @@ fun ActionDetailScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (isVideo) "▶️ 影片（動態軌跡範本）" else "🖼️ 圖片（靜態手指範本）",
+                                text = if (isVideo) "▶️ 影片（動態軌跡＋手指範本）" else "🖼️ 圖片（靜態手指範本）",
                                 fontSize = 16.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = if (isVideo) Color(0xFFE91E63) else Color(0xFF3F51B5)
