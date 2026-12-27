@@ -44,9 +44,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -1088,29 +1089,58 @@ fun DictionaryScreen(onBack: () -> Unit) {
 }
 
 // =========================================================================
-// 練習模式（自動分流：靜態手指比對 + 動態揮動 DTW 含手指關節比對）
+// 練習模式（進場倒數3秒 -> 5秒作答[閃紅提示答錯] -> 時間到顯示隨機範例3秒 / 答對全屏綠）
 // =========================================================================
+// =========================================================================
+// 練習模式（隨機抽20題[不夠則重複] -> 倒數3秒 -> 5秒作答 -> 時間到背景變紅 / 答對全屏綠 -> 20題結算）
+// =========================================================================
+enum class PracticePhase {
+    LOADING,
+    EMPTY,
+    PREPARE,  // 剛按進去倒數 3 秒
+    PLAYING,  // 5 秒作答中（上方題號+倒數秒數、中間動作文字）
+    TIMEOUT,  // 時間到，紅色背景 + 隨機圖/影片 3 秒
+    CORRECT,  // 答對了，全屏綠色
+    FINISHED  // 20 題全部完成，顯示結算
+}
+
 @Composable
 fun PracticeScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    var isLoadingTemplates by remember { mutableStateOf(true) }
+    val totalQuestions = 20
+
     var templates by remember { mutableStateOf<List<ActionTemplate>>(emptyList()) }
     var actionNames by remember { mutableStateOf<List<String>>(emptyList()) }
+    var actionMediaMap: Map<String, List<File>> by remember { mutableStateOf(emptyMap()) }
+
+    // 20 題測驗清單與進度
+    var questionList by remember { mutableStateOf<List<String>>(emptyList()) }
+    var currentQuestionIndex by remember { mutableIntStateOf(0) }
+    var correctCount by remember { mutableIntStateOf(0) }
     var currentTargetAction by remember { mutableStateOf("") }
 
-    var matchScore by remember { mutableFloatStateOf(0f) }
-    var isPassed by remember { mutableStateOf(false) }
+    var phase by remember { mutableStateOf(PracticePhase.LOADING) }
+    var prepareCountdown by remember { mutableIntStateOf(3) }
+    var playCountdown by remember { mutableIntStateOf(5) }
+    var flashRed by remember { mutableStateOf(false) }
+
+    // 時間到時要顯示的隨機示範檔案
+    var timeoutFile by remember { mutableStateOf<File?>(null) }
+    var timeoutBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var isTimeoutVideoReady by remember { mutableStateOf(false) }
+
     var poseLandmarks by remember { mutableStateOf<List<NormalizedLandmark>>(emptyList()) }
     var handLandmarksList by remember { mutableStateOf<List<List<NormalizedLandmark>>>(emptyList()) }
     var imageWidth by remember { mutableIntStateOf(1) }
     var imageHeight by remember { mutableIntStateOf(1) }
 
     var holdStartTime by remember { mutableLongStateOf(0L) }
+    var lastWrongFlashTime by remember { mutableLongStateOf(0L) }
     var isDestroyed by remember { mutableStateOf(false) }
-    val passThreshold = 0.88f
 
+    val passThreshold = 0.88f
     val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
     val recentArmFrames = remember { ArrayDeque<FloatArray>() }
     val recentHandFrames = remember { ArrayDeque<FloatArray?>() }
@@ -1148,16 +1178,57 @@ fun PracticeScreen(onBack: () -> Unit) {
         )
     }
 
-    fun pickNextQuestion(names: List<String>) {
-        if (names.isEmpty()) return
-        val next = if (names.size == 1) names[0] else names.filter { it != currentTargetAction }.random()
+    // 產生 20 題測驗清單（題庫夠則隨機不重複抽 20 題；不夠則重複補足到 20 題）
+    fun generateQuestions(names: List<String>, count: Int): List<String> {
+        if (names.isEmpty()) return emptyList()
+        return if (names.size >= count) {
+            names.shuffled().take(count)
+        } else {
+            val result = mutableListOf<String>()
+            while (result.size < count) {
+                val batch = names.shuffled()
+                for (item in batch) {
+                    if (result.size >= count) break
+                    // 盡量避免連續兩題完全一樣（當題庫大於 1 題時）
+                    if (result.isNotEmpty() && result.last() == item && names.size > 1) {
+                        continue
+                    }
+                    result.add(item)
+                }
+            }
+            result
+        }
+    }
+
+    // 切換到指定題號並開始 5 秒作答
+    fun startQuestionAt(index: Int, list: List<String>) {
+        if (index >= list.size) {
+            tts?.speak("測驗結束，答對${correctCount}題", TextToSpeech.QUEUE_FLUSH, null, null)
+            phase = PracticePhase.FINISHED
+            return
+        }
+        val next = list[index]
+        currentQuestionIndex = index
         currentTargetAction = next
-        isPassed = false
-        matchScore = 0f
+        playCountdown = 5
         holdStartTime = 0L
+        flashRed = false
+        timeoutBitmap?.recycle()
+        timeoutBitmap = null
+        timeoutFile = null
+        isTimeoutVideoReady = false
         recentArmFrames.clear()
         recentHandFrames.clear()
-        tts?.speak("請比出：$next", TextToSpeech.QUEUE_FLUSH, null, null)
+        phase = PracticePhase.PLAYING
+        tts?.speak(next, TextToSpeech.QUEUE_FLUSH, null, null)
+    }
+
+    // 重新開始新一輪 20 題
+    fun restartQuiz() {
+        correctCount = 0
+        currentQuestionIndex = 0
+        questionList = generateQuestions(actionNames, totalQuestions)
+        phase = PracticePhase.PREPARE
     }
 
     DisposableEffect(Unit) {
@@ -1168,21 +1239,94 @@ fun PracticeScreen(onBack: () -> Unit) {
             tts?.shutdown()
             poseLandmarker.close()
             handLandmarker.close()
+            timeoutBitmap?.recycle()
         }
     }
 
+    // 1. 載入範本與每個動作對應的媒體檔案清單
     LaunchedEffect(Unit) {
-        val loaded = loadAllActionTemplates(context)
-        templates = loaded
-        val uniqueNames = loaded.map { it.actionName }.distinct()
+        val loadedTemplates = loadAllActionTemplates(context)
+        val mediaMap = withContext(Dispatchers.IO) {
+            val map = mutableMapOf<String, List<File>>()
+            val actionsRoot = File(context.filesDir, "actions")
+            if (actionsRoot.exists() && actionsRoot.isDirectory) {
+                actionsRoot.listFiles()?.filter { it.isDirectory }?.forEach { dir ->
+                    val files = dir.listFiles()?.filter { it.isFile } ?: emptyList()
+                    if (files.isNotEmpty()) map[dir.name] = files
+                }
+            }
+            map
+        }
+        templates = loadedTemplates
+        actionMediaMap = mediaMap
+        val uniqueNames = loadedTemplates.map { it.actionName }.distinct()
         actionNames = uniqueNames
-        isLoadingTemplates = false
-        if (uniqueNames.isNotEmpty()) {
-            pickNextQuestion(uniqueNames)
+        if (uniqueNames.isEmpty()) {
+            phase = PracticePhase.EMPTY
+        } else {
+            correctCount = 0
+            currentQuestionIndex = 0
+            questionList = generateQuestions(uniqueNames, totalQuestions)
+            phase = PracticePhase.PREPARE
+        }
+    }
+
+    // 2. 狀態機計時器控制
+    LaunchedEffect(phase) {
+        when (phase) {
+            PracticePhase.PREPARE -> {
+                prepareCountdown = 3
+                while (prepareCountdown > 0) {
+                    delay(1000L)
+                    prepareCountdown--
+                }
+                startQuestionAt(0, questionList)
+            }
+            PracticePhase.PLAYING -> {
+                playCountdown = 5
+                while (playCountdown > 0 && phase == PracticePhase.PLAYING) {
+                    delay(1000L)
+                    playCountdown--
+                }
+                if (phase == PracticePhase.PLAYING && playCountdown == 0) {
+                    // 時間到：隨機選取該動作的一張圖片或影片
+                    val files = actionMediaMap[currentTargetAction].orEmpty()
+                    val picked = files.randomOrNull()
+                    timeoutFile = picked
+                    isTimeoutVideoReady = false
+                    if (picked != null && !picked.extension.equals("mp4", ignoreCase = true)) {
+                        timeoutBitmap = withContext(Dispatchers.IO) {
+                            loadCorrectedBitmap(picked.absolutePath)
+                        }
+                    }
+                    tts?.speak("時間到，$currentTargetAction", TextToSpeech.QUEUE_FLUSH, null, null)
+                    phase = PracticePhase.TIMEOUT
+                }
+            }
+            PracticePhase.TIMEOUT -> {
+                // 停住 3 秒後自動下一題
+                delay(3000L)
+                startQuestionAt(currentQuestionIndex + 1, questionList)
+            }
+            PracticePhase.CORRECT -> {
+                // 全屏綠「答對」顯示 1.5 秒後自動下一題
+                delay(1500L)
+                startQuestionAt(currentQuestionIndex + 1, questionList)
+            }
+            else -> {}
+        }
+    }
+
+    // 3. 答錯閃紅背景自動復原
+    LaunchedEffect(flashRed) {
+        if (flashRed) {
+            delay(350L)
+            flashRed = false
         }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
+        // 底層：相機即時預覽
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
@@ -1243,10 +1387,10 @@ fun PracticeScreen(onBack: () -> Unit) {
                             val armVec = if (currentPose.isNotEmpty()) extractDynamicArmVector(currentPose) else null
                             val primaryHandVec = if (currentHands.isNotEmpty()) extractHandVector(currentHands[0]) else null
 
-                            var bestTargetScore = 0f
-                            val targetTemplates = templates.filter { it.actionName == currentTargetAction }
+                            var topName = ""
+                            var topScore = 0f
 
-                            if (armVec != null) {
+                            if (armVec != null && templates.isNotEmpty() && phase == PracticePhase.PLAYING) {
                                 recentArmFrames.addLast(armVec)
                                 recentHandFrames.addLast(primaryHandVec)
                                 if (recentArmFrames.size > 12) recentArmFrames.removeFirst()
@@ -1256,24 +1400,28 @@ fun PracticeScreen(onBack: () -> Unit) {
                                 if (isCurrentlyMoving) lastMoveTime = now
                                 val moving = (now - lastMoveTime) < 800L
 
-                                // 1. 靜態範本比對
                                 if (currentHands.isNotEmpty()) {
                                     for (hand in currentHands) {
                                         val handVec = extractHandVector(hand) ?: continue
-                                        for (t in targetTemplates.filter { !it.isDynamic }) {
+                                        for (t in templates.filter { !it.isDynamic }) {
                                             val score = calculateStaticScore(armVec, handVec, t)
-                                            if (score > bestTargetScore) bestTargetScore = score
+                                            if (score > topScore) {
+                                                topScore = score
+                                                topName = t.actionName
+                                            }
                                         }
                                     }
                                 }
 
-                                // 2. 動態範本比對（手臂軌跡 + 手指關節）
                                 if (moving && recentArmFrames.size >= 6) {
                                     val liveSeq = recentArmFrames.toList()
                                     val liveHandSeq = recentHandFrames.toList()
-                                    for (t in targetTemplates.filter { it.isDynamic && it.sequence != null }) {
+                                    for (t in templates.filter { it.isDynamic && it.sequence != null }) {
                                         val score = calculateDtwSimilarity(liveSeq, t.sequence!!, liveHandSeq, t.handSequence)
-                                        if (score > bestTargetScore) bestTargetScore = score
+                                        if (score > topScore) {
+                                            topScore = score
+                                            topName = t.actionName
+                                        }
                                     }
                                 }
                             }
@@ -1286,20 +1434,28 @@ fun PracticeScreen(onBack: () -> Unit) {
                                     imageHeight = h
                                     poseLandmarks = currentPose
                                     handLandmarksList = currentHands
-                                    matchScore = bestTargetScore
 
-                                    if (!isPassed && currentTargetAction.isNotEmpty()) {
-                                        if (bestTargetScore >= passThreshold) {
-                                            val tNow = System.currentTimeMillis()
+                                    if (phase == PracticePhase.PLAYING && topScore >= passThreshold && topName.isNotEmpty()) {
+                                        val tNow = System.currentTimeMillis()
+                                        if (topName == currentTargetAction) {
+                                            // 做出正確動作：維持 0.45 秒即判定答對
                                             if (holdStartTime == 0L) {
                                                 holdStartTime = tNow
-                                            } else if (tNow - holdStartTime >= 600L) {
-                                                isPassed = true
-                                                tts?.speak("答對了！你好棒！", TextToSpeech.QUEUE_FLUSH, null, null)
+                                            } else if (tNow - holdStartTime >= 450L) {
+                                                correctCount++
+                                                phase = PracticePhase.CORRECT
+                                                tts?.speak("答對了！", TextToSpeech.QUEUE_FLUSH, null, null)
                                             }
                                         } else {
+                                            // 偵測到「其他動作」：閃一下全屏紅色
                                             holdStartTime = 0L
+                                            if (tNow - lastWrongFlashTime > 1000L) {
+                                                lastWrongFlashTime = tNow
+                                                flashRed = true
+                                            }
                                         }
+                                    } else {
+                                        holdStartTime = 0L
                                     }
                                 }
                             }
@@ -1331,109 +1487,367 @@ fun PracticeScreen(onBack: () -> Unit) {
             }
         )
 
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            if (imageWidth > 0 && imageHeight > 0) {
-                val scale = maxOf(size.width / imageWidth, size.height / imageHeight)
-                val scaledWidth = imageWidth * scale
-                val scaledHeight = imageHeight * scale
-                val offsetX = (size.width - scaledWidth) / 2f
-                val offsetY = (size.height - scaledHeight) / 2f
-                fun toOffset(lm: NormalizedLandmark) = Offset(
-                    x = lm.x() * scaledWidth + offsetX,
-                    y = lm.y() * scaledHeight + offsetY
-                )
+        // 骨架繪製（僅在 PLAYING 狀態顯示）
+        if (phase == PracticePhase.PLAYING) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                if (imageWidth > 0 && imageHeight > 0) {
+                    val scale = maxOf(size.width / imageWidth, size.height / imageHeight)
+                    val scaledWidth = imageWidth * scale
+                    val scaledHeight = imageHeight * scale
+                    val offsetX = (size.width - scaledWidth) / 2f
+                    val offsetY = (size.height - scaledHeight) / 2f
+                    fun toOffset(lm: NormalizedLandmark) = Offset(
+                        x = lm.x() * scaledWidth + offsetX,
+                        y = lm.y() * scaledHeight + offsetY
+                    )
 
-                val poseColor = if (isPassed) Color(0xFF00E676) else Color(0xFFFFD600)
-                if (poseLandmarks.isNotEmpty()) {
-                    for ((s, e) in POSE_CONNECTIONS) {
-                        if (s < poseLandmarks.size && e < poseLandmarks.size) {
-                            drawLine(poseColor, toOffset(poseLandmarks[s]), toOffset(poseLandmarks[e]), 10f, StrokeCap.Round)
+                    if (poseLandmarks.isNotEmpty()) {
+                        for ((s, e) in POSE_CONNECTIONS) {
+                            if (s < poseLandmarks.size && e < poseLandmarks.size) {
+                                drawLine(Color(0xFFFFD600), toOffset(poseLandmarks[s]), toOffset(poseLandmarks[e]), 10f, StrokeCap.Round)
+                            }
                         }
                     }
-                }
-                for (hand in handLandmarksList) {
-                    if (hand.size >= 21) {
-                        for ((s, e) in HAND_CONNECTIONS) {
-                            drawLine(Color(0xFF00E5FF), toOffset(hand[s]), toOffset(hand[e]), 7f, StrokeCap.Round)
-                        }
-                        for (pt in hand) {
-                            drawCircle(Color.White, 7f, toOffset(pt))
+                    for (hand in handLandmarksList) {
+                        if (hand.size >= 21) {
+                            for ((s, e) in HAND_CONNECTIONS) {
+                                drawLine(Color(0xFF00E5FF), toOffset(hand[s]), toOffset(hand[e]), 7f, StrokeCap.Round)
+                            }
+                            for (pt in hand) {
+                                drawCircle(Color.White, 7f, toOffset(pt))
+                            }
                         }
                     }
                 }
             }
         }
 
-        Surface(
-            color = Color.Black.copy(alpha = 0.78f),
-            shape = RoundedCornerShape(20.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .align(Alignment.TopCenter)
-                .padding(top = 48.dp, start = 20.dp, end = 20.dp)
-        ) {
-            Column(
-                modifier = Modifier.padding(20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                when {
-                    isLoadingTemplates -> {
-                        CircularProgressIndicator(color = Color.White, modifier = Modifier.size(28.dp))
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text("正在載入題庫...", color = Color.White, fontSize = 16.sp)
+        // =================================================================
+        // 依狀態渲染對應的 UI 畫面
+        // =================================================================
+        when (phase) {
+            PracticePhase.LOADING -> {
+                Box(
+                    modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.7f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator(color = Color.White)
+                        Spacer(modifier = Modifier.height(16.dp))
+                        Text("正在載入題庫...", color = Color.White, fontSize = 20.sp)
                     }
-                    actionNames.isEmpty() -> {
-                        Text("動作庫目前是空的", color = Color(0xFFFFAB40), fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                        Text("請先到「錄製動作」新增照片或影片！", color = Color.LightGray, fontSize = 14.sp)
+                }
+            }
+
+            PracticePhase.EMPTY -> {
+                Box(
+                    modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.85f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
+                        Text("動作庫目前是空的", color = Color(0xFFFFAB40), fontSize = 28.sp, fontWeight = FontWeight.Bold)
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Text("請先到「錄製動作」新增照片或影片！", color = Color.LightGray, fontSize = 18.sp)
+                        Spacer(modifier = Modifier.height(32.dp))
+                        Button(onClick = onBack, modifier = Modifier.fillMaxWidth(0.6f).height(56.dp)) {
+                            Text("返回首頁", fontSize = 18.sp)
+                        }
                     }
-                    else -> {
+                }
+            }
+
+            PracticePhase.PREPARE -> {
+                Box(
+                    modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.65f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("準備開始（共 $totalQuestions 題）", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+                        Spacer(modifier = Modifier.height(16.dp))
                         Text(
-                            text = if (isPassed) "✅ 答對了：$currentTargetAction" else "請比出：$currentTargetAction",
-                            color = if (isPassed) Color(0xFF00E676) else Color.White,
-                            fontSize = 30.sp,
+                            text = "$prepareCountdown",
+                            color = Color(0xFFFFD600),
+                            fontSize = 120.sp,
                             fontWeight = FontWeight.Bold
                         )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            text = "符合度：${(matchScore * 100).toInt()}%（達 88% 過關）",
-                            color = Color.LightGray,
-                            fontSize = 15.sp
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        LinearProgressIndicator(
-                            progress = { matchScore },
-                            modifier = Modifier.fillMaxWidth().height(10.dp),
-                            color = if (matchScore >= passThreshold) Color(0xFF00E676) else Color(0xFFFF9800),
-                            trackColor = Color.DarkGray
-                        )
                     }
                 }
             }
-        }
 
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 48.dp, start = 24.dp, end = 24.dp),
-            horizontalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            Button(
-                onClick = onBack,
-                colors = ButtonDefaults.buttonColors(containerColor = Color.DarkGray.copy(alpha = 0.85f)),
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.weight(1f).height(56.dp)
-            ) {
-                Text("返回首頁", fontSize = 18.sp, color = Color.White, fontWeight = FontWeight.Bold)
+            PracticePhase.PLAYING -> {
+                if (flashRed) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Red.copy(alpha = 0.65f))
+                    )
+                }
+
+                Box(modifier = Modifier.fillMaxSize()) {
+                    // 上方：題號進度 + 倒數秒數
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 48.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Surface(
+                            color = Color.Black.copy(alpha = 0.65f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.padding(bottom = 8.dp)
+                        ) {
+                            Text(
+                                text = "第 ${currentQuestionIndex + 1} / ${questionList.size} 題",
+                                color = Color(0xFFFFD600),
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                            )
+                        }
+
+                        Surface(
+                            color = Color.Black.copy(alpha = 0.7f),
+                            shape = RoundedCornerShape(20.dp)
+                        ) {
+                            Text(
+                                text = "$playCountdown 秒",
+                                color = if (playCountdown <= 2) Color(0xFFFF5252) else Color.White,
+                                fontSize = 40.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 32.dp, vertical = 12.dp)
+                            )
+                        }
+                    }
+
+                    // 中間：大字指定動作名稱
+                    Text(
+                        text = currentTargetAction,
+                        color = Color.White,
+                        fontSize = 64.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(24.dp))
+                            .padding(horizontal = 36.dp, vertical = 16.dp)
+                    )
+
+                    // 底部：返回首頁按鈕
+                    OutlinedButton(
+                        onClick = onBack,
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = Color.Black.copy(alpha = 0.5f),
+                            contentColor = Color.White
+                        ),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 48.dp)
+                            .fillMaxWidth(0.5f)
+                            .height(52.dp)
+                    ) {
+                        Text("返回首頁", fontSize = 18.sp)
+                    }
+                }
             }
-            if (actionNames.isNotEmpty()) {
-                Button(
-                    onClick = { pickNextQuestion(actionNames) },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4CAF50)),
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.weight(1f).height(56.dp)
+
+            // 時間到：紅色背景 + 隨機示範圖片/影片 + 白色動作名稱，停住 3 秒
+            PracticePhase.TIMEOUT -> {
+                val file = timeoutFile
+                val isVideo = file?.extension?.equals("mp4", ignoreCase = true) == true
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xFFE53935))
+                        .padding(horizontal = 24.dp, vertical = 48.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Text("下一題", fontSize = 18.sp, color = Color.White, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = "時間到",
+                        fontSize = 44.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        modifier = Modifier.padding(bottom = 16.dp)
+                    )
+
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        shape = RoundedCornerShape(24.dp),
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFFFFEBEE)),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 6.dp)
+                    ) {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            if (isVideo && file != null) {
+                                key(file.absolutePath) {
+                                    AndroidView(
+                                        modifier = Modifier.fillMaxSize(),
+                                        factory = { ctx ->
+                                            android.view.TextureView(ctx).apply {
+                                                var mediaPlayer: MediaPlayer? = null
+
+                                                fun updateTextureSize(viewW: Int, viewH: Int, videoW: Int, videoH: Int) {
+                                                    if (viewW == 0 || viewH == 0 || videoW == 0 || videoH == 0) return
+                                                    val maxScale = maxOf(
+                                                        viewW.toFloat() / videoW.toFloat(),
+                                                        viewH.toFloat() / videoH.toFloat()
+                                                    )
+                                                    val matrix = Matrix().apply {
+                                                        setScale(
+                                                            (videoW * maxScale) / viewW.toFloat(),
+                                                            (videoH * maxScale) / viewH.toFloat(),
+                                                            viewW / 2f,
+                                                            viewH / 2f
+                                                        )
+                                                    }
+                                                    setTransform(matrix)
+                                                }
+
+                                                surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
+                                                    override fun onSurfaceTextureAvailable(
+                                                        surface: android.graphics.SurfaceTexture,
+                                                        width: Int,
+                                                        height: Int
+                                                    ) {
+                                                        mediaPlayer = MediaPlayer().apply {
+                                                            setDataSource(ctx, Uri.fromFile(file))
+                                                            setSurface(android.view.Surface(surface))
+                                                            isLooping = true
+                                                            setVolume(0f, 0f)
+                                                            setOnVideoSizeChangedListener { _, vw, vh ->
+                                                                updateTextureSize(width, height, vw, vh)
+                                                            }
+                                                            setOnPreparedListener { mp ->
+                                                                updateTextureSize(width, height, mp.videoWidth, mp.videoHeight)
+                                                                mp.setOnInfoListener { _, what, _ ->
+                                                                    if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                                                                        isTimeoutVideoReady = true
+                                                                        true
+                                                                    } else false
+                                                                }
+                                                                mp.start()
+                                                            }
+                                                            prepareAsync()
+                                                        }
+                                                    }
+                                                    override fun onSurfaceTextureSizeChanged(s: android.graphics.SurfaceTexture, w: Int, h: Int) {
+                                                        mediaPlayer?.let { updateTextureSize(w, h, it.videoWidth, it.videoHeight) }
+                                                    }
+                                                    override fun onSurfaceTextureDestroyed(s: android.graphics.SurfaceTexture): Boolean {
+                                                        mediaPlayer?.release()
+                                                        mediaPlayer = null
+                                                        return true
+                                                    }
+                                                    override fun onSurfaceTextureUpdated(s: android.graphics.SurfaceTexture) {}
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
+                                if (!isTimeoutVideoReady) {
+                                    CircularProgressIndicator(color = Color(0xFFD32F2F))
+                                }
+                            } else if (timeoutBitmap != null) {
+                                Image(
+                                    bitmap = timeoutBitmap!!.asImageBitmap(),
+                                    contentDescription = currentTargetAction,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                CircularProgressIndicator(color = Color(0xFFD32F2F))
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = currentTargetAction,
+                        fontSize = 48.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        modifier = Modifier.padding(top = 20.dp)
+                    )
+                }
+            }
+
+            // 答對了：全屏綠色背景 + 中間「答對」
+            PracticePhase.CORRECT -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xFF4CAF50)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "答對",
+                        fontSize = 80.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                }
+            }
+
+            // 20 題測驗結束：結算畫面
+            PracticePhase.FINISHED -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xFF1E88E5)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.padding(horizontal = 32.dp)
+                    ) {
+                        Text(
+                            text = "測驗完成！",
+                            fontSize = 44.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
+                        )
+                        Spacer(modifier = Modifier.height(24.dp))
+                        Text(
+                            text = "$correctCount / ${questionList.size}",
+                            fontSize = 72.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFFFFD600)
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        val accuracy = if (questionList.isNotEmpty()) {
+                            (correctCount * 100) / questionList.size
+                        } else 0
+                        Text(
+                            text = "正確率：$accuracy%",
+                            fontSize = 24.sp,
+                            color = Color.White.copy(alpha = 0.9f)
+                        )
+                        Spacer(modifier = Modifier.height(48.dp))
+                        Button(
+                            onClick = { restartQuiz() },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4CAF50)),
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(60.dp)
+                        ) {
+                            Text("再來一次", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                        }
+                        Spacer(modifier = Modifier.height(16.dp))
+                        OutlinedButton(
+                            onClick = onBack,
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = Color.White.copy(alpha = 0.15f),
+                                contentColor = Color.White
+                            ),
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(56.dp)
+                        ) {
+                            Text("返回首頁", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
                 }
             }
         }
