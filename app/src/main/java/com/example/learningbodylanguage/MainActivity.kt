@@ -7,6 +7,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -764,12 +765,18 @@ fun MainAppNavigation() {
 }
 
 // =========================================================================
-// 動作字典（顯示縮圖 + 名稱 + 點擊發音）
+// 動作字典（影片改用 TextureView 置中裁切放大填滿格子 + 無限迴圈）
 // =========================================================================
 @Composable
 fun DictionaryScreen(onBack: () -> Unit) {
     val context = LocalContext.current
-    var items by remember { mutableStateOf<List<Triple<String, Int, Bitmap?>>>(emptyList()) }
+
+    // 儲存 (動作名稱, 該動作資料夾內的所有照片與影片檔案清單)
+    var actionGroups by remember { mutableStateOf<List<Pair<String, List<File>>>>(emptyList()) }
+    var currentActionIndex by remember { mutableIntStateOf(0) }
+    var currentMediaFile by remember { mutableStateOf<File?>(null) }
+    var currentBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var isVideoReady by remember { mutableStateOf(false) }
     var isLoading by remember { mutableStateOf(true) }
 
     val tts = remember {
@@ -786,103 +793,282 @@ fun DictionaryScreen(onBack: () -> Unit) {
         onDispose {
             tts?.stop()
             tts?.shutdown()
-            items.forEach { it.third?.recycle() }
+            currentBitmap?.recycle()
         }
     }
 
+    // 1. 讀取所有動作資料夾及其內的所有檔案
     LaunchedEffect(Unit) {
         val loaded = withContext(Dispatchers.IO) {
             val actionsRoot = File(context.filesDir, "actions")
-            val list = mutableListOf<Triple<String, Int, Bitmap?>>()
+            val list = mutableListOf<Pair<String, List<File>>>()
             if (actionsRoot.exists() && actionsRoot.isDirectory) {
-                actionsRoot.listFiles()?.filter { it.isDirectory }?.sortedBy { it.name }?.forEach { dir ->
-                    val count = dir.listFiles()?.count { it.isFile } ?: 0
-                    if (count > 0) {
-                        val thumb = loadThumbnailForAction(dir)
-                        list.add(Triple(dir.name, count, thumb))
+                actionsRoot.listFiles()
+                    ?.filter { it.isDirectory }
+                    ?.sortedBy { it.name }
+                    ?.forEach { dir ->
+                        val files = dir.listFiles()?.filter { it.isFile } ?: emptyList()
+                        if (files.isNotEmpty()) {
+                            list.add(dir.name to files)
+                        }
                     }
-                }
             }
             list
         }
-        items = loaded
+        actionGroups = loaded
         isLoading = false
+        if (loaded.isNotEmpty()) {
+            currentMediaFile = loaded[0].second.random()
+            tts?.speak(loaded[0].first, TextToSpeech.QUEUE_FLUSH, null, null)
+        }
+    }
+
+    // 2. 當 currentMediaFile 改變時，立刻清除舊畫面狀態，再載入新圖/影片
+    LaunchedEffect(currentMediaFile) {
+        val file = currentMediaFile
+        isVideoReady = false
+        currentBitmap?.recycle()
+        currentBitmap = null
+
+        if (file != null && !file.extension.equals("mp4", ignoreCase = true)) {
+            val bmp = withContext(Dispatchers.IO) {
+                loadCorrectedBitmap(file.absolutePath)
+            }
+            currentBitmap = bmp
+        }
+    }
+
+    // 切換同一個動作裡的「另一張」隨機照片/影片
+    fun switchRandomSameAction() {
+        if (actionGroups.isEmpty()) return
+        val (name, files) = actionGroups[currentActionIndex]
+        val nextFile = if (files.size > 1) {
+            files.filter { it.absolutePath != currentMediaFile?.absolutePath }.random()
+        } else {
+            files.first()
+        }
+        isVideoReady = false
+        currentMediaFile = nextFile
+        tts?.speak(name, TextToSpeech.QUEUE_FLUSH, null, null)
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 24.dp, vertical = 48.dp)
+            .padding(horizontal = 24.dp, vertical = 40.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text(
-            text = "動作字典",
-            fontSize = 28.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(bottom = 8.dp)
-        )
-        Text(
-            text = "點擊圖卡可以聽語音讀出動作名稱",
-            fontSize = 15.sp,
-            color = Color.Gray,
-            modifier = Modifier.padding(bottom = 16.dp)
-        )
+        when {
+            isLoading -> {
+                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
+                }
+            }
+            actionGroups.isEmpty() -> {
+                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = "目前還沒有動作喔！\n請先到「錄製動作」新增。",
+                        color = Color.Gray,
+                        fontSize = 18.sp
+                    )
+                }
+            }
+            else -> {
+                val (actionName, files) = actionGroups[currentActionIndex]
+                val file = currentMediaFile
+                val isVideo = file?.extension?.equals("mp4", ignoreCase = true) == true
 
-        if (isLoading) {
-            Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator()
-            }
-        } else if (items.isEmpty()) {
-            Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                Text("目前還沒有動作喔！請先到「錄製動作」新增。", color = Color.Gray, fontSize = 16.sp)
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxWidth().weight(1f),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                items(items, key = { it.first }) { (name, count, thumb) ->
-                    Card(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                tts?.speak(name, TextToSpeech.QUEUE_FLUSH, null, null)
-                            },
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(containerColor = Color(0xFFE3F2FD))
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            if (thumb != null) {
-                                Image(
-                                    bitmap = thumb.asImageBitmap(),
-                                    contentDescription = name,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .size(72.dp)
-                                        .clip(RoundedCornerShape(12.dp))
+                // 上方：大字標題（點擊也能發音）
+                Text(
+                    text = actionName,
+                    fontSize = 48.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFF0D47A1),
+                    modifier = Modifier
+                        .clickable { tts?.speak(actionName, TextToSpeech.QUEUE_FLUSH, null, null) }
+                        .padding(bottom = 12.dp)
+                )
+
+                // 中間：大型展示框（點擊切換同義的不同照片/影片 + 唸出名稱）
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .clickable { switchRandomSameAction() },
+                    shape = RoundedCornerShape(24.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFFE3F2FD)),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 6.dp)
+                ) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        if (isVideo && file != null) {
+                            key(file.absolutePath) {
+                                AndroidView(
+                                    modifier = Modifier.fillMaxSize(),
+                                    factory = { ctx ->
+                                        android.view.TextureView(ctx).apply {
+                                            var mediaPlayer: MediaPlayer? = null
+
+                                            // 計算置中裁切放大矩陣 (CenterCrop)
+                                            fun updateTextureSize(viewW: Int, viewH: Int, videoW: Int, videoH: Int) {
+                                                if (viewW == 0 || viewH == 0 || videoW == 0 || videoH == 0) return
+                                                val scaleX = viewW.toFloat() / videoW.toFloat()
+                                                val scaleY = viewH.toFloat() / videoH.toFloat()
+                                                val maxScale = maxOf(scaleX, scaleY)
+
+                                                val matrix = Matrix().apply {
+                                                    setScale(
+                                                        (videoW * maxScale) / viewW.toFloat(),
+                                                        (videoH * maxScale) / viewH.toFloat(),
+                                                        viewW / 2f,
+                                                        viewH / 2f
+                                                    )
+                                                }
+                                                setTransform(matrix)
+                                            }
+
+                                            surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
+                                                override fun onSurfaceTextureAvailable(
+                                                    surface: android.graphics.SurfaceTexture,
+                                                    width: Int,
+                                                    height: Int
+                                                ) {
+                                                    mediaPlayer = MediaPlayer().apply {
+                                                        setDataSource(ctx, Uri.fromFile(file))
+                                                        setSurface(android.view.Surface(surface))
+                                                        isLooping = true
+                                                        setVolume(0f, 0f)
+                                                        setOnVideoSizeChangedListener { _, vw, vh ->
+                                                            updateTextureSize(width, height, vw, vh)
+                                                        }
+                                                        setOnPreparedListener { mp ->
+                                                            updateTextureSize(width, height, mp.videoWidth, mp.videoHeight)
+                                                            mp.setOnInfoListener { _, what, _ ->
+                                                                if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                                                                    isVideoReady = true
+                                                                    true
+                                                                } else {
+                                                                    false
+                                                                }
+                                                            }
+                                                            mp.start()
+                                                        }
+                                                        prepareAsync()
+                                                    }
+                                                }
+
+                                                override fun onSurfaceTextureSizeChanged(
+                                                    surface: android.graphics.SurfaceTexture,
+                                                    width: Int,
+                                                    height: Int
+                                                ) {
+                                                    mediaPlayer?.let {
+                                                        updateTextureSize(width, height, it.videoWidth, it.videoHeight)
+                                                    }
+                                                }
+
+                                                override fun onSurfaceTextureDestroyed(surface: android.graphics.SurfaceTexture): Boolean {
+                                                    mediaPlayer?.release()
+                                                    mediaPlayer = null
+                                                    return true
+                                                }
+
+                                                override fun onSurfaceTextureUpdated(surface: android.graphics.SurfaceTexture) {}
+                                            }
+
+                                            setOnClickListener { switchRandomSameAction() }
+                                        }
+                                    }
                                 )
-                            } else {
+                            }
+                            if (!isVideoReady) {
                                 Box(
                                     modifier = Modifier
-                                        .size(72.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(Color(0xFF90CAF9)),
+                                        .fillMaxSize()
+                                        .background(Color(0xFFE3F2FD)),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Text(text = name.take(1), fontSize = 28.sp, color = Color.White, fontWeight = FontWeight.Bold)
+                                    CircularProgressIndicator(color = Color(0xFF1976D2))
                                 }
                             }
-                            Spacer(modifier = Modifier.width(16.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(text = name, fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Color(0xFF0D47A1))
-                                Text(text = "共 $count 個示範檔 • 點擊播放語音", fontSize = 14.sp, color = Color(0xFF1976D2))
-                            }
-                            Text(text = "🔊", fontSize = 24.sp)
+                        } else if (currentBitmap != null) {
+                            Image(
+                                bitmap = currentBitmap!!.asImageBitmap(),
+                                contentDescription = actionName,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            CircularProgressIndicator(color = Color(0xFF1976D2))
                         }
+
+                        // 右上角：顯示動作進度與範本數量提示
+                        Surface(
+                            color = Color.Black.copy(alpha = 0.65f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(12.dp)
+                        ) {
+                            val fileHint = if (files.size > 1) "點擊換下一張" else "點擊發音"
+                            Text(
+                                text = "${currentActionIndex + 1}/${actionGroups.size} • 共 ${files.size} 個 ($fileHint) 🔊",
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(24.dp))
+
+                // 下方：上一個 / 下一個 大按鈕（無限迴圈切換不同動作）
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            if (actionGroups.size > 1) {
+                                isVideoReady = false
+                                currentBitmap?.recycle()
+                                currentBitmap = null
+                                currentActionIndex = (currentActionIndex - 1 + actionGroups.size) % actionGroups.size
+                                val (prevName, prevFiles) = actionGroups[currentActionIndex]
+                                currentMediaFile = prevFiles.random()
+                                tts?.speak(prevName, TextToSpeech.QUEUE_FLUSH, null, null)
+                            }
+                        },
+                        enabled = actionGroups.size > 1,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2196F3)),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(64.dp)
+                    ) {
+                        Text("上一個", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    }
+
+                    Button(
+                        onClick = {
+                            if (actionGroups.size > 1) {
+                                isVideoReady = false
+                                currentBitmap?.recycle()
+                                currentBitmap = null
+                                currentActionIndex = (currentActionIndex + 1) % actionGroups.size
+                                val (nextName, nextFiles) = actionGroups[currentActionIndex]
+                                currentMediaFile = nextFiles.random()
+                                tts?.speak(nextName, TextToSpeech.QUEUE_FLUSH, null, null)
+                            }
+                        },
+                        enabled = actionGroups.size > 1,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2196F3)),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(64.dp)
+                    ) {
+                        Text("下一個", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Color.White)
                     }
                 }
             }
@@ -891,7 +1077,9 @@ fun DictionaryScreen(onBack: () -> Unit) {
         Spacer(modifier = Modifier.height(16.dp))
         OutlinedButton(
             onClick = onBack,
-            modifier = Modifier.fillMaxWidth().height(56.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(52.dp),
             shape = RoundedCornerShape(16.dp)
         ) {
             Text("返回首頁", fontSize = 18.sp)
@@ -2286,7 +2474,7 @@ fun HomeScreen(onNavigate: (AppScreen) -> Unit) {
         modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 48.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text(text = "輔助性溝通常用手勢教學系統", fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 32.dp))
+        Text(text = "溝通手勢教學系統", fontSize = 30.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 32.dp))
         MenuCardButton("動作字典", "瀏覽圖卡與語音說明", Color(0xFF2196F3), Modifier.fillMaxWidth().weight(1f)) { onNavigate(AppScreen.DICTIONARY) }
         Spacer(modifier = Modifier.height(16.dp))
         MenuCardButton("練習", "逐步學習動作與意思", Color(0xFF4CAF50), Modifier.fillMaxWidth().weight(1f)) { onNavigate(AppScreen.PRACTICE) }
